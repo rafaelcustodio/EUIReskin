@@ -63,10 +63,15 @@ end
 -------------------------------------------------------------------------------
 --  Saved state
 -------------------------------------------------------------------------------
-local DB
+local DB        -- account-wide (filters, UI state)
+local CharDB    -- per-character (signup roles + note)
 local function InitDB()
     EUILFGFilterDB = EUILFGFilterDB or {}
     DB = EUILFGFilterDB
+    EUILFGFilterCharDB = EUILFGFilterCharDB or {}
+    CharDB = EUILFGFilterCharDB
+    CharDB.signup = CharDB.signup or {}            -- inscrição (por personagem)
+    CharDB.signup.roles = CharDB.signup.roles or {}   -- ["TANK"|"HEALER"|"DAMAGER"] = true
     DB.filters = DB.filters or {}
     local f = DB.filters
     f.dungeons     = f.dungeons or {}      -- [challengeMapID] = true (selected)
@@ -80,10 +85,15 @@ local function InitDB()
     f.onlyEligible = f.onlyEligible or false  -- client-side, group-aware: hide groups with no slot for me/my group
     f.raids        = f.raids        or {}  -- [activityGroupID] = true (selected)
     f.raidDiffs    = f.raidDiffs    or {}  -- ["LFR"|"Normal"|"Heroic"|"Mythic"] = true
+    if DB.optionsCollapsed == nil then DB.optionsCollapsed = false end  -- "Signup options" section state
     return DB
 end
 
 local function Filters() return (DB and DB.filters) or InitDB().filters end
+
+-- Roles de inscrição escolhidas no painel "Signup options" (por personagem). Tabela
+-- ["TANK"|"HEALER"|"DAMAGER"] = true; vazia significa "usar minha role atual".
+local function SignupRoles() return (CharDB and CharDB.signup and CharDB.signup.roles) or {} end
 
 local function AnyRaidFilterActive()
     local f = Filters()
@@ -184,6 +194,37 @@ local function MakeLabel(parent, text, size, accent)
     if accent then fs:SetTextColor(ACCENT[1], ACCENT[2], ACCENT[3])
     else fs:SetTextColor(0.86, 0.86, 0.86) end
     return fs
+end
+
+-- Texcoords into Interface\LFGFrame\UI-LFG-ICON-ROLES (256x256, 67x67 cells).
+-- This is the texture/grid Blizzard's GetTexCoordsForRole uses; we fall back to a
+-- manual grid so the crop is right even if that global is unavailable.
+local function RoleTexCoords(role)
+    if type(GetTexCoordsForRole) == "function" then return GetTexCoordsForRole(role) end
+    local tw, th, cw, ch = 256, 256, 67, 67
+    if role == "TANK"    then return GetTexCoordsByGrid(1, 2, tw, th, cw, ch)
+    elseif role == "HEALER"  then return GetTexCoordsByGrid(2, 1, tw, th, cw, ch)
+    elseif role == "DAMAGER" then return GetTexCoordsByGrid(2, 2, tw, th, cw, ch) end
+end
+
+-- A toggle button showing a single LFG role icon (Tank/Healer/DPS).
+local ROLE_LABEL = { TANK = "Tank", HEALER = "Healer", DAMAGER = "DPS" }
+local function MakeRoleButton(parent, role, w, h)
+    local b = MakeButton(parent, "", w, h, true)
+    if b.text then b.text:Hide() end
+    local ic = b:CreateTexture(nil, "ARTWORK")
+    ic:SetSize(h - 6, h - 6); ic:SetPoint("CENTER")
+    ic:SetTexture("Interface\\LFGFrame\\UI-LFG-ICON-ROLES")
+    ic:SetTexCoord(RoleTexCoords(role))
+    b.icon = ic
+    b.role = role
+    b:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(ROLE_LABEL[self.role] or self.role)
+        GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    return b
 end
 
 -------------------------------------------------------------------------------
@@ -541,8 +582,15 @@ local function InstallOneClickHook()
         if not ResultMythicPlus(info) then return end          -- M+ only
         local _, appStatus = C_LFGList.GetApplicationInfo(resultID)
         if appStatus == "applied" or appStatus == "applying" then return end
-        local role = MyRole()
-        pcall(C_LFGList.ApplyToGroup, resultID, role == "TANK", role == "HEALER", role == "DAMAGER")
+        -- Sign up with the roles chosen in "Signup options"; if none are set, fall
+        -- back to my current spec's role (the previous behaviour).
+        local r = SignupRoles()
+        local t, h, d = r.TANK == true, r.HEALER == true, r.DAMAGER == true
+        if not (t or h or d) then
+            local role = MyRole()
+            t, h, d = role == "TANK", role == "HEALER", role == "DAMAGER"
+        end
+        pcall(C_LFGList.ApplyToGroup, resultID, t, h, d)
     end)
 end
 
@@ -1061,6 +1109,135 @@ SelectLFGCategoryByName = function(want)
     end
 end
 
+-------------------------------------------------------------------------------
+--  "LFG Options" -- collapsible section pinned just below the filter panel.
+--  For now it only provides the expand/collapse chrome (empty body); option
+--  widgets get added here later. Collapsed state persists in EUILFGFilterDB.
+-------------------------------------------------------------------------------
+local optionsSection, optionsBody, optionsArrow
+local OPTIONS_HEADER_H = 24
+local OPTIONS_BODY_H   = 116
+
+local signupRoleButtons = {}
+
+-- Sync the role toggles with the saved state, disabling role buttons the player's
+-- spec can't fill (UnitGetAvailableRoles). The note box is Blizzard's protected
+-- EditBox, so it's not touched here.
+local function RefreshSignupWidgets()
+    if not (CharDB and CharDB.signup) then return end
+    local r = CharDB.signup.roles or {}
+    local canTank, canHeal, canDPS = UnitGetAvailableRoles("player")
+    local canRole = { TANK = canTank, HEALER = canHeal, DAMAGER = canDPS }
+    for _, b in ipairs(signupRoleButtons) do
+        local allowed = canRole[b.role] and true or false
+        b:SetSelected(r[b.role] == true)
+        b:SetEnabled(allowed)
+        if b.icon then b.icon:SetDesaturated(not allowed); b.icon:SetAlpha(allowed and 1 or 0.35) end
+    end
+end
+
+local function RefreshOptionsCollapsed()
+    if not optionsSection then return end
+    local collapsed = DB and DB.optionsCollapsed
+    if collapsed then
+        optionsBody:Hide()
+        optionsSection:SetHeight(OPTIONS_HEADER_H)
+        optionsArrow:SetText("+")
+    else
+        optionsBody:Show()
+        optionsSection:SetHeight(OPTIONS_HEADER_H + OPTIONS_BODY_H)
+        optionsArrow:SetText("\226\128\147")   -- en dash "–" as the open (minus) glyph
+    end
+end
+
+local function BuildOptionsSection()
+    local s = CreateFrame("Frame", nil, panel)
+    s:SetPoint("TOPLEFT", panel, "BOTTOMLEFT", 0, -6)
+    s:SetPoint("TOPRIGHT", panel, "BOTTOMRIGHT", 0, -6)
+    s:SetHeight(OPTIONS_HEADER_H)
+    Backdrop(s, BG_A)
+    optionsSection = s
+
+    -- Clickable header bar -- whole bar toggles collapse/expand.
+    local header = CreateFrame("Button", nil, s)
+    header:SetPoint("TOPLEFT"); header:SetPoint("TOPRIGHT")
+    header:SetHeight(OPTIONS_HEADER_H)
+    local hl = header:CreateTexture(nil, "HIGHLIGHT")
+    hl:SetAllPoints(); hl:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.18)
+
+    local title = MakeLabel(header, "Signup options", 13, true)
+    title:SetPoint("LEFT", 8, 0)
+
+    optionsArrow = MakeLabel(header, "\226\128\147", 16, false)
+    optionsArrow:SetPoint("RIGHT", -10, 0)
+
+    header:SetScript("OnClick", function()
+        if not DB then return end
+        DB.optionsCollapsed = not DB.optionsCollapsed
+        RefreshOptionsCollapsed()
+    end)
+
+    -- Body -- signup role selection + application note.
+    local body = CreateFrame("Frame", nil, s)
+    body:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, 0)
+    body:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, 0)
+    body:SetHeight(OPTIONS_BODY_H)
+    optionsBody = body
+
+    -- Thin separator under the header.
+    local sep = body:CreateTexture(nil, "ARTWORK")
+    sep:SetColorTexture(BORDER[1], BORDER[2], BORDER[3], BORDER[4])
+    sep:SetPoint("TOPLEFT", 0, 0); sep:SetPoint("TOPRIGHT", 0, 0); sep:SetHeight(1)
+
+    -- "Sign up as:" -- role toggles (Tank / Healer / DPS). These drive the role(s)
+    -- the one-click signup applies with (see InstallOneClickHook).
+    local roleLabel = MakeLabel(body, "Sign up as:", 11)
+    roleLabel:SetPoint("TOPLEFT", 8, -10)
+
+    local rbW, rbH, rbGap = 30, 24, 6
+    for i, role in ipairs({ "TANK", "HEALER", "DAMAGER" }) do
+        local b = MakeRoleButton(body, role, rbW, rbH)
+        b:SetPoint("TOPLEFT", roleLabel, "BOTTOMLEFT", (i - 1) * (rbW + rbGap), -6)
+        b:SetScript("OnClick", function(self)
+            local sg = CharDB.signup; sg.roles = sg.roles or {}
+            sg.roles[self.role] = (not sg.roles[self.role]) or nil
+            self:SetSelected(sg.roles[self.role] == true)
+        end)
+        signupRoleButtons[#signupRoleButtons + 1] = b
+    end
+
+    -- Application note. We RE-PARENT Blizzard's native note box
+    -- (LFGListApplicationDialog.Description) into our panel -- the exact approach
+    -- PGFinder uses. Because it stays the live note widget, C_LFGList.ApplyToGroup
+    -- sends whatever is typed here even on a one-click signup (which never opens
+    -- the dialog). Its text is also persisted per-character.
+    local noteLabel = MakeLabel(body, "Note", 11)
+    noteLabel:SetPoint("TOPLEFT", roleLabel, "BOTTOMLEFT", 0, -40)
+
+    local desc = _G.LFGListApplicationDialog and _G.LFGListApplicationDialog.Description
+    if desc and desc.EditBox then
+        desc:SetParent(body)
+        desc:ClearAllPoints()
+        desc:SetPoint("TOPLEFT", noteLabel, "BOTTOMLEFT", 0, -6)
+        desc:SetSize(PANEL_W - 24, 22)
+        Backdrop(desc, BG_A)
+        local eb = desc.EditBox
+        eb:SetMaxLetters(50)
+        eb:SetSize(PANEL_W - 24, 22)
+        eb:SetTextColor(1, 1, 1)
+        -- This is Blizzard's PROTECTED note EditBox: addons may re-anchor/resize it
+        -- (as PGFinder does), but calling :SetText is illegal ("disabled by security
+        -- settings"). So the note can't be pre-filled or persisted -- the player
+        -- types it each session, and it's the live buffer ApplyToGroup reads.
+    end
+
+    -- Default the role selection to my current spec's role the first time.
+    if not next(CharDB.signup.roles) then CharDB.signup.roles[MyRole()] = true end
+    RefreshSignupWidgets()
+
+    RefreshOptionsCollapsed()
+end
+
 local HookRaiderIO
 local function BuildPanel()
     if panel then return end
@@ -1095,6 +1272,7 @@ local function BuildPanel()
     quickView = BuildQuickView()
     mplusView = BuildMplusView()
     raidView  = BuildRaidView()
+    BuildOptionsSection()
     ShowView("quick")
     panel:Hide()
 
@@ -1133,7 +1311,7 @@ local function UpdatePanelVisibility()
     if ShouldShow() then
         panel:Show()
         for _, host in ipairs(affixHosts) do RefreshAffixRow(host) end
-        RefreshKeyButtons(); RefreshDungeonButtons(); RefreshRoleWidgets(); RefreshRaidButtons()
+        RefreshKeyButtons(); RefreshDungeonButtons(); RefreshRoleWidgets(); RefreshRaidButtons(); RefreshSignupWidgets()
     else
         panel:Hide()
     end
