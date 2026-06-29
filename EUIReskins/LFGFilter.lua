@@ -23,13 +23,21 @@
 --  Only Mythic+ listings are ever touched; every other category passes through
 --  untouched, so raid/quest/custom searches are unaffected.
 -------------------------------------------------------------------------------
-local ADDON = ...
+local ADDON, NS = ...
 
 -- In raid instances / combat the Group Finder marks listing fields (activityIDs,
 -- numMembers, leaderOverallDungeonScore, ...) as "secret": indexing, comparing,
 -- or iterating them from addon code taints execution and throws. issecretvalue()
 -- lets us detect and bail before touching any of them.
 local issecretvalue = issecretvalue or function() return false end
+
+-- Sub-features (region tags, applicant sort) are gated by toggles in the
+-- EUIReskins options panel, stored in EUIReskinsDB.modules (default on). Checked
+-- at call time so flipping a switch applies on the next list refresh -- no reload.
+local function ModuleOn(key)
+    local db = EUIReskinsDB
+    return not (db and db.modules and db.modules[key] == false)
+end
 
 -- ---- Look (matches the EUIReskins / ElvUI palette) -------------------------
 local BG     = { 0.06, 0.06, 0.06 }
@@ -69,6 +77,7 @@ local function InitDB()
     f.roleAvailable= f.roleAvailable or false
     f.bloodlust    = f.bloodlust    or false
     f.noMyClass    = f.noMyClass    or false
+    f.onlyEligible = f.onlyEligible or false  -- client-side, group-aware: hide groups with no slot for me/my group
     f.raids        = f.raids        or {}  -- [activityGroupID] = true (selected)
     f.raidDiffs    = f.raidDiffs    or {}  -- ["LFR"|"Normal"|"Heroic"|"Mythic"] = true
     return DB
@@ -86,7 +95,7 @@ local function AnyFilterActive()
     if next(f.dungeons) then return true end
     if (f.leaderScore or 0) > 0 then return true end
     if (f.dungeonScore or 0) > 0 then return true end
-    return f.hasTank or f.hasHealer or f.roleAvailable or f.bloodlust or f.noMyClass
+    return f.hasTank or f.hasHealer or f.roleAvailable or f.bloodlust or f.noMyClass or f.onlyEligible
 end
 
 local function ResetFilters()
@@ -94,6 +103,7 @@ local function ResetFilters()
     wipe(f.dungeons)
     f.leaderScore, f.dungeonScore = 0, 0
     f.hasTank, f.hasHealer, f.roleAvailable, f.bloodlust, f.noMyClass = false, false, false, false, false
+    f.onlyEligible = false
     wipe(f.raids); wipe(f.raidDiffs)
 end
 
@@ -376,6 +386,32 @@ local function FilterContext()
     return nil
 end
 
+-- Group-aware eligibility (mirrors RePGFinder's HasRemainingSlotsForLocalPlayerRole).
+-- True if the listing still has an open slot for my role -- and, when I'm in a
+-- party, for every role my whole group brings. Used by the "Only Eligible" filter.
+local ROLE_REMAINING_KEY = { TANK = "TANK_REMAINING", HEALER = "HEALER_REMAINING", DAMAGER = "DAMAGER_REMAINING" }
+local function HasOpenSlotForMe(resultID)
+    local mc = C_LFGList.GetSearchResultMemberCounts(resultID)
+    if not mc then return true end            -- can't tell -> don't hide
+    if issecretvalue(mc) then return true end
+    if IsInGroup() then
+        local groupRoles = { TANK = 0, HEALER = 0, DAMAGER = 0 }
+        local myRole = MyRole()
+        if groupRoles[myRole] then groupRoles[myRole] = groupRoles[myRole] + 1 end
+        local n = (GetNumGroupMembers and GetNumGroupMembers()) or 1
+        for i = 1, n - 1 do                   -- excludes the player
+            local role = UnitGroupRolesAssigned and UnitGroupRolesAssigned("party" .. i)
+            if role and groupRoles[role] then groupRoles[role] = groupRoles[role] + 1 end
+        end
+        for role, amount in pairs(groupRoles) do
+            if amount > 0 and (mc[ROLE_REMAINING_KEY[role]] or 0) < amount then return false end
+        end
+        return true
+    end
+    local role = MyRole()
+    return (mc[ROLE_REMAINING_KEY[role]] or 0) > 0
+end
+
 local function PassesMythicPlus(resultID)
     local info = C_LFGList.GetSearchResultInfo(resultID)
     if not info then return true end
@@ -383,6 +419,7 @@ local function PassesMythicPlus(resultID)
     if not act then return false end          -- M+ only (server already scoped, belt-and-suspenders)
 
     local f = Filters()
+    if f.onlyEligible and not HasOpenSlotForMe(resultID) then return false end
     -- Dungeon selection is handled server-side by the Advanced Filter; here we
     -- only apply the things the Advanced Filter can't express.
     if (f.leaderScore or 0) > 0 then
@@ -484,6 +521,29 @@ local function RefreshSearch()
     if sp and sp:IsVisible() and type(LFGListSearchPanel_UpdateResultList) == "function" then
         LFGListSearchPanel_UpdateResultList(sp)
     end
+end
+
+-- One-click sign up: selecting an M+ result applies to it immediately with my
+-- current role. Leader-only when grouped, never in combat, M+ only, and skips
+-- listings already applied/applying so re-selecting an applied result is a no-op.
+local _oneClickHooked = false
+local function InstallOneClickHook()
+    if _oneClickHooked or type(LFGListSearchPanel_SelectResult) ~= "function" then return end
+    _oneClickHooked = true
+    hooksecurefunc("LFGListSearchPanel_SelectResult", function(_, resultID)
+        if not resultID then return end
+        if not ModuleOn("oneClickSignup") then return end
+        if InCombatLockdown() then return end
+        if IsInGroup() and not UnitIsGroupLeader("player") then return end
+        local info = C_LFGList.GetSearchResultInfo(resultID)
+        if not info then return end
+        if issecretvalue(info.activityIDs) then return end
+        if not ResultMythicPlus(info) then return end          -- M+ only
+        local _, appStatus = C_LFGList.GetApplicationInfo(resultID)
+        if appStatus == "applied" or appStatus == "applying" then return end
+        local role = MyRole()
+        pcall(C_LFGList.ApplyToGroup, resultID, role == "TANK", role == "HEALER", role == "DAMAGER")
+    end)
 end
 
 -- Push our M+ dungeon selection into Blizzard's server-side Advanced Filter
@@ -661,6 +721,7 @@ local function RefreshRoleWidgets()
     if roleWidgets.hasHealer then roleWidgets.hasHealer:SetSelected(f.hasHealer) end
     if roleWidgets.bloodlust then roleWidgets.bloodlust:SetSelected(f.bloodlust) end
     if roleWidgets.noMyClass then roleWidgets.noMyClass:SetSelected(f.noMyClass) end
+    if roleWidgets.onlyEligible then roleWidgets.onlyEligible:SetSelected(f.onlyEligible) end
     if roleWidgets.leaderBox then roleWidgets.leaderBox:SetText(tostring(f.leaderScore or 0)) end
     if roleWidgets.dungeonBox then roleWidgets.dungeonBox:SetText(tostring(f.dungeonScore or 0)) end
 end
@@ -730,6 +791,13 @@ local function BuildMplusView()
     local back = MakeButton(v, "<", 22, 18)
     back:SetPoint("TOPLEFT", 12, -50)
     back:SetScript("OnClick", function() ShowView("quick") end)
+
+    -- Reset (X) -- top-right, same line as the back button. Clears all M+ filters.
+    local reset = MakeButton(v, "X", 22, 18)
+    reset:SetPoint("TOPRIGHT", -12, -50)
+    reset:SetScript("OnClick", function()
+        ResetFilters(); RefreshDungeonButtons(); RefreshRoleWidgets(); MplusReSearch()
+    end)
 
     -- The dungeon toggles live in their own container so everything below can
     -- anchor to its BOTTOM and reflow when it fills. The Premade activity list is
@@ -803,18 +871,28 @@ local function BuildMplusView()
     roleWidgets.leaderBox  = scoreRow("Leader Score Over",  -8,  "leaderScore")
     roleWidgets.dungeonBox = scoreRow("Dungeon Score Over", -38, "dungeonScore")
 
-    -- Role Available (full width).
-    local ra = MakeButton(v, "Role Available", PANEL_W - 24, 24, true)
-    ra:SetPoint("TOP", grid, "BOTTOM", 0, -72)
+    -- Role Available / Only Eligible (split, same line). Both answer "is there
+    -- room for me?": Role Available checks my role against a fixed 1/1/3 comp;
+    -- Only Eligible uses the leader's declared open slots and is group-aware.
+    local sideMargin, midGap = 12, 8
+    local halfW = (PANEL_W - sideMargin * 2 - midGap) / 2
+    local ra = MakeButton(v, "Role Available", halfW, 24, true)
+    ra:SetPoint("TOPLEFT", grid, "BOTTOMLEFT", 0, -72)
     ra:SetScript("OnClick", function(self)
         local f = Filters(); f.roleAvailable = not f.roleAvailable
         self:SetSelected(f.roleAvailable); RefreshSearch()
     end)
     roleWidgets.roleAvailable = ra
 
-    -- Has Tank / Has Healer (split) -- same 12px margins as the full-width rows.
-    local sideMargin, midGap = 12, 8
-    local halfW = (PANEL_W - sideMargin * 2 - midGap) / 2
+    local oe = MakeButton(v, "Only Eligible", halfW, 24, true)
+    oe:SetPoint("TOPRIGHT", grid, "BOTTOMRIGHT", 0, -72)
+    oe:SetScript("OnClick", function(self)
+        local f = Filters(); f.onlyEligible = not f.onlyEligible
+        self:SetSelected(f.onlyEligible); RefreshSearch()
+    end)
+    roleWidgets.onlyEligible = oe
+
+    -- Has Tank / Has Healer (split) -- same 12px margins as the rows above.
     local ht = MakeButton(v, "Has Tank", halfW, 24, true)
     ht:SetPoint("TOPLEFT", grid, "BOTTOMLEFT", 0, -100)
     ht:SetScript("OnClick", function(self)
@@ -846,13 +924,6 @@ local function BuildMplusView()
         self:SetSelected(f.noMyClass); MplusReSearch()
     end)
     roleWidgets.noMyClass = nmc
-
-    -- Default (reset).
-    local def = MakeButton(v, "Default", PANEL_W - 24, 24)
-    def:SetPoint("TOP", grid, "BOTTOM", 0, -168)
-    def:SetScript("OnClick", function()
-        ResetFilters(); RefreshDungeonButtons(); RefreshRoleWidgets(); MplusReSearch()
-    end)
 
     -- List key (bottom).
     MakeListKeyButton(v)
@@ -1313,11 +1384,137 @@ local function UpdateEntryPreview(entry)
     end
 end
 
+-- Região do servidor do líder, prefixada (colorida) no nome do grupo. Vale para
+-- TODA categoria (não só M+) -- a região depende do realm do líder, não da
+-- atividade. Blizzard reescreve entry.Name:SetText() a cada update antes deste
+-- post-hook, então o prefixo nunca acumula; mesmo assim guardamos o último texto
+-- composto em EntryData para o caso raro de o update não redefinir o nome.
+local function UpdateEntryRegion(entry)
+    if not entry or entry:IsForbidden() then return end
+    if not ModuleOn("regionTags") then return end
+    if not (entry.Name and NS and NS.GetRegionTag) then return end
+    local resultID = entry.resultID
+    if not resultID then return end
+    if not (C_LFGList and C_LFGList.GetSearchResultInfo) then return end
+    local info = C_LFGList.GetSearchResultInfo(resultID)
+    if not info then return end
+
+    local leaderName = info.leaderName
+    if not leaderName or issecretvalue(leaderName) or leaderName == "" then return end
+    local tag = NS.GetRegionTag(leaderName)
+    if not tag then return end
+
+    local d = EntryData(entry)
+    local base = entry.Name:GetText() or ""
+    if d.regionComposed and base == d.regionComposed then return end   -- já é nosso (não foi redefinido)
+    local newText = tag .. " " .. base
+    entry.Name:SetText(newText)
+    d.regionComposed = newText
+end
+
 local _previewHook = false
 local function InstallEntryPreviewHook()
     if _previewHook or type(LFGListSearchEntry_Update) ~= "function" then return end
     _previewHook = true
-    hooksecurefunc("LFGListSearchEntry_Update", function(entry) pcall(UpdateEntryPreview, entry) end)
+    hooksecurefunc("LFGListSearchEntry_Update", function(entry)
+        pcall(UpdateEntryPreview, entry)
+        pcall(UpdateEntryRegion, entry)
+    end)
+end
+
+-- Região do servidor do candidato, anexada (colorida) ao nome. O nome (1º retorno
+-- de GetApplicantMemberInfo) vem como "Nome-Realm" para cross-realm; candidatos do
+-- mesmo realm caem no GetRealmName() dentro de NS.GetRegion. Vale para toda
+-- categoria. Blizzard reescreve member.Name a cada update, então não acumula;
+-- ainda assim guardamos o texto composto em EntryData por segurança.
+local function UpdateApplicantRegion(member, appID, memberIdx)
+    if not member or member:IsForbidden() then return end
+    if not ModuleOn("regionTags") then return end
+    if not (member.Name and NS and NS.GetRegionTag) then return end
+    if not (appID and memberIdx) then return end
+    if not (C_LFGList and C_LFGList.GetApplicantMemberInfo) then return end
+
+    local name = C_LFGList.GetApplicantMemberInfo(appID, memberIdx)
+    if not name or issecretvalue(name) or name == "" then return end
+    local tag = NS.GetRegionTag(name)
+    if not tag then return end
+
+    local d = EntryData(member)
+    local base = member.Name:GetText() or ""
+    if d.regionComposed and base == d.regionComposed then return end   -- já é nosso
+    local newText = tag .. "  " .. base   -- região à esquerda do nome
+    member.Name:SetText(newText)
+    d.regionComposed = newText
+end
+
+local _applicantRegionHook = false
+local function InstallApplicantRegionHook()
+    if _applicantRegionHook or type(LFGListApplicationViewer_UpdateApplicantMember) ~= "function" then return end
+    _applicantRegionHook = true
+    hooksecurefunc("LFGListApplicationViewer_UpdateApplicantMember", function(member, appID, memberIdx)
+        pcall(UpdateApplicantRegion, member, appID, memberIdx)
+    end)
+end
+
+-------------------------------------------------------------------------------
+--  Applicant sort: order candidates by overall M+ rating, highest first.
+--  Post-hook of LFGListUtil_SortApplicants (the PGF pattern, like our
+--  LFGListUtil_SortSearchResults hook) -- re-sorts the SAME table in place by
+--  each applicant's overall dungeon score, for M+ listings only; other
+--  categories pass through untouched. Gated by the "Sort Applicants" toggle,
+--  checked at call time so it applies without a /reload.
+--    GetApplicantMemberInfo's 12th return is the overall M+ rating (dungeonScore);
+--    the honorLevel at #6 is the classic off-by-one to watch for here.
+-------------------------------------------------------------------------------
+local function ApplicantNumMembers(appID)
+    if not (C_LFGList and C_LFGList.GetApplicantInfo) then return 1 end
+    local _, _, _, numMembers = C_LFGList.GetApplicantInfo(appID)
+    if type(numMembers) ~= "number" or issecretvalue(numMembers) or numMembers < 1 then return 1 end
+    return numMembers
+end
+
+local function ApplicantOverallScore(appID)
+    if not appID or issecretvalue(appID) then return -1 end
+    if not (C_LFGList and C_LFGList.GetApplicantMemberInfo) then return -1 end
+    local best = -1
+    for i = 1, ApplicantNumMembers(appID) do
+        local _name, _class, _lclass, _level, _ilvl, _honor,
+              _tank, _heal, _dmg, _role, _rel, dungeonScore
+              = C_LFGList.GetApplicantMemberInfo(appID, i)
+        if type(dungeonScore) == "number" and not issecretvalue(dungeonScore)
+            and dungeonScore > best then
+            best = dungeonScore
+        end
+    end
+    return best
+end
+
+local _applicantSortHook = false
+local function InstallApplicantSortHook()
+    if _applicantSortHook or type(LFGListUtil_SortApplicants) ~= "function" then return end
+    _applicantSortHook = true
+    hooksecurefunc("LFGListUtil_SortApplicants", function(applicants)
+        if type(applicants) ~= "table" then return end
+        if not ModuleOn("applicantSort") then return end
+
+        -- M+ listings only (gate on the active entry's activity).
+        local entry = C_LFGList.GetActiveEntryInfo and C_LFGList.GetActiveEntryInfo()
+        local actID = entry and entry.activityIDs and entry.activityIDs[1]
+        if not actID or issecretvalue(actID) then return end
+        local act = C_LFGList.GetActivityInfoTable and C_LFGList.GetActivityInfoTable(actID)
+        if not (act and act.isMythicPlusActivity) then return end
+
+        -- Cache scores so the comparator never re-queries the API mid-sort.
+        local score = {}
+        for _, appID in ipairs(applicants) do
+            score[appID] = ApplicantOverallScore(appID)
+        end
+        table.sort(applicants, function(a, b)
+            local sa, sb = score[a] or -1, score[b] or -1
+            if sa ~= sb then return sa > sb end
+            return a < b   -- stable tiebreak by appID
+        end)
+    end)
 end
 
 local _lfgHooked = false
@@ -1328,7 +1525,10 @@ local function HookLFG()
     ResolveRaidsCategory()
     BuildPanel()
     InstallFilterHook()
+    InstallOneClickHook()
     InstallEntryPreviewHook()
+    InstallApplicantRegionHook()
+    InstallApplicantSortHook()
 
     -- Re-evaluate visibility on every relevant navigation (mirrors how PGF stays
     -- pinned). PVPUIFrame is load-on-demand, so we also catch its show frame.

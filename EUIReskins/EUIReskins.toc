@@ -8,4 +8,5 @@
 ## IconTexture: Interface\AddOns\EUIReskins\media\eui-logo.tga
 
 EUIReskins.lua
+Regions.lua
 LFGFilter.lua

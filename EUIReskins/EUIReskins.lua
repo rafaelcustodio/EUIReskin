@@ -2746,6 +2746,7 @@ local DEFAULT_MODULES = {
     encounterJournal = true, socket = true, worldMap = true,
     -- feature flags (not reskin modules; gate behaviour, no apply fn)
     specQueueIcon = true, tabAccentEUI = false, tabOutline = true,
+    regionTags = true, applicantSort = true, oneClickSignup = true,
 }
 local function InitDB()
     EUIReskinsDB = EUIReskinsDB or {}
@@ -2875,6 +2876,9 @@ local MODULE_SECTIONS = {
     } },
     { title = "Additional Features", items = {
         { key = "lfgFilter",    text = "LFG Filter",          desc = "Premade Group Finder filter panel: Mythic+ dungeon + raid filters, quick category jumps, and List Key." },
+        { key = "regionTags",   text = "Region Tags",         desc = "Prefix group-leader and applicant names with a coloured server-region tag (OCE / US / MEX / BR). Needs LFG Filter on." },
+        { key = "applicantSort", text = "Sort Applicants",    desc = "Sort the Premade Groups applicant list by overall M+ rating, highest first. Mythic+ listings only. Needs LFG Filter on." },
+        { key = "oneClickSignup", text = "One-Click Sign Up", desc = "Selecting a Mythic+ search result applies to it immediately with your current role. Needs LFG Filter on." },
         { key = "specQueueIcon", text = "Spec Queue Icon",    desc = "Show applicants' spec icons instead of role icons in the Premade Groups applicant list." },
         { key = "minimapBtn",   text = "Minimap Button",      desc = "Show the EUI Reskins minimap button. Turn off to remove it." },
         -- Tab underline + EUI accent temporarily disabled (commented out per request).
