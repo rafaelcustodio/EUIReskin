@@ -5,6 +5,7 @@
 ## Version: 1.13.0
 ## OptionalDeps: EllesmereUI
 ## SavedVariables: EUIReskinsDB, EUILFGFilterDB
+## SavedVariablesPerCharacter: EUILFGFilterCharDB
 ## IconTexture: Interface\AddOns\EUIReskins\media\eui-logo.tga
 
 EUIReskins.lua
